@@ -1,0 +1,230 @@
+name: Zip to APK
+# Upload a .zip to the repo root. This workflow turns it into an APK and puts the APK in Releases.
+# Supported zips: web projects (index.html, css, js), Android Gradle projects, and flat Kotlin projects
+# (Fx.kt style files with app-build.gradle.kts).
+on:
+  push:
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+    inputs:
+      zip:
+        description: 'Zip file name in the repo root (leave empty to build all new zips)'
+        required: false
+permissions:
+  contents: write
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Find zips to convert
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip }}
+        run: |
+          if [ -n "$ZIP_INPUT" ]; then
+            echo "$ZIP_INPUT" > zips.txt
+          else
+            git diff --name-only --diff-filter=AM HEAD~1 HEAD -- '*.zip' > zips.txt 2>/dev/null || git ls-files '*.zip' > zips.txt
+          fi
+          echo "Zips to convert:"
+          cat zips.txt
+      - name: Convert
+        id: convert
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p out work
+          FAILED=0
+
+          make_shell() { # $1 = shell dir, $2 = package id, $3 = app label
+            S="$1"; mkdir -p "$S/app/src/main/java/com/zip2apk/shell" "$S/app/src/main/assets"
+            cat > "$S/settings.gradle.kts" <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "WebShell"
+          include(":app")
+          EOF
+            cat > "$S/build.gradle.kts" <<'EOF'
+          plugins {
+              id("com.android.application") version "8.6.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+          }
+          EOF
+            echo "android.useAndroidX=true" > "$S/gradle.properties"
+            cat > "$S/app/build.gradle.kts" <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.zip2apk.shell"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "__PKG__"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+            cat > "$S/app/src/main/AndroidManifest.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="__NAME__"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+            cat > "$S/app/src/main/java/com/zip2apk/shell/MainActivity.kt" <<'EOF'
+          package com.zip2apk.shell
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+
+          class MainActivity : Activity() {
+              private lateinit var web: WebView
+              private var chooser: ValueCallback<Array<Uri>>? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  web = WebView(this)
+                  setContentView(web)
+                  val s = web.settings
+                  s.javaScriptEnabled = true
+                  s.domStorageEnabled = true
+                  s.allowFileAccess = true
+                  s.allowUniversalAccessFromFileURLs = true
+                  s.mediaPlaybackRequiresUserGesture = false
+                  web.webViewClient = WebViewClient()
+                  web.webChromeClient = object : WebChromeClient() {
+                      override fun onShowFileChooser(
+                          view: WebView,
+                          callback: ValueCallback<Array<Uri>>,
+                          params: WebChromeClient.FileChooserParams
+                      ): Boolean {
+                          chooser?.onReceiveValue(null)
+                          chooser = callback
+                          return try {
+                              startActivityForResult(params.createIntent(), 1)
+                              true
+                          } catch (e: Exception) {
+                              chooser = null
+                              false
+                          }
+                      }
+                  }
+                  web.loadUrl("file:///android_asset/index.html")
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  if (requestCode == 1) {
+                      chooser?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+                      chooser = null
+                  } else {
+                      super.onActivityResult(requestCode, resultCode, data)
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (web.canGoBack()) web.goBack() else super.onBackPressed()
+              }
+          }
+          EOF
+            sed -i "s|__PKG__|$2|; s|__NAME__|$3|" "$S/app/build.gradle.kts" "$S/app/src/main/AndroidManifest.xml"
+          }
+
+          while IFS= read -r Z; do
+            [ -z "$Z" ] && continue
+            if [ ! -f "$Z" ]; then echo "Missing file: $Z"; FAILED=1; continue; fi
+            NAME=$(basename "$Z" .zip)
+            SAFE=$(printf '%s' "$NAME" | tr -c 'a-zA-Z0-9' '_' | tr 'A-Z' 'a-z')
+            LABEL=$(printf '%s' "$NAME" | tr -c 'a-zA-Z0-9 ._-' ' ')
+            PKG="com.zip2apk.z$(printf '%s' "$NAME" | cksum | cut -d' ' -f1)"
+            W="work/$SAFE"; rm -rf "$W"; mkdir -p "$W/src"
+            echo "=== $Z"
+            if ! unzip -q "$Z" -d "$W/src"; then echo "Cannot unzip $Z"; FAILED=1; continue; fi
+            rm -rf "$W/src/__MACOSX"
+            R="$W/src"
+            while [ "$(ls -A "$R" | wc -l)" = 1 ] && [ -d "$R/$(ls -A "$R")" ]; do R="$R/$(ls -A "$R")"; done
+            APK=""
+            if [ -f "$R/app-build.gradle.kts" ]; then
+              echo "Type: flat Android project (kt files + app-build.gradle.kts)"
+              PK=$(grep -h -m1 '^package ' "$R"/*.kt | head -1 | awk '{print $2}' | tr . /)
+              D="$R/app/src/main/java/${PK:-com/example/app}"
+              mkdir -p "$D"; mv "$R"/*.kt "$D"/
+              mv "$R/AndroidManifest.xml" "$R/app/src/main/"
+              mv "$R/app-build.gradle.kts" "$R/app/build.gradle.kts"
+              (cd "$R" && gradle :app:assembleDebug --no-daemon -q) || { FAILED=1; continue; }
+              APK=$(find "$R" -path '*outputs/apk/debug/*.apk' | head -1)
+            elif [ -f "$R/settings.gradle.kts" ] || [ -f "$R/settings.gradle" ]; then
+              echo "Type: Gradle Android project"
+              (cd "$R" && gradle assembleDebug --no-daemon -q) || { FAILED=1; continue; }
+              APK=$(find "$R" -path '*outputs/apk/debug/*.apk' | head -1)
+            elif find "$R" -iname '*.html' | grep -q .; then
+              echo "Type: web project (HTML, CSS, JS)"
+              IDX=$(find "$R" -iname 'index.html' | awk '{print length($0) " " $0}' | sort -n | head -1 | cut -d' ' -f2-)
+              if [ -z "$IDX" ]; then IDX=$(find "$R" -iname '*.html' | head -1); fi
+              WROOT=$(dirname "$IDX"); ENTRY=$(basename "$IDX")
+              make_shell "$W/shell" "$PKG" "$LABEL"
+              cp -r "$WROOT"/. "$W/shell/app/src/main/assets/"
+              if [ "$ENTRY" != "index.html" ]; then cp "$WROOT/$ENTRY" "$W/shell/app/src/main/assets/index.html"; fi
+              (cd "$W/shell" && gradle :app:assembleDebug --no-daemon -q) || { FAILED=1; continue; }
+              APK=$(find "$W/shell" -path '*outputs/apk/debug/*.apk' | head -1)
+            else
+              echo "Unknown zip content: need an Android project or a web project with an .html file"
+              FAILED=1; continue
+            fi
+            if [ -n "$APK" ] && [ -f "$APK" ]; then
+              cp "$APK" "out/$NAME.apk"; echo "OK: out/$NAME.apk"
+            else
+              echo "No APK was produced for $Z"; FAILED=1
+            fi
+          done < zips.txt
+          ls -la out
+          exit $FAILED
+      - name: Publish APKs to Releases
+        if: hashFiles('out/*.apk') != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: APK build ${{ github.run_number }}
+          files: out/*.apk
+          make_latest: true
+      - name: Report failure
+        if: steps.convert.outcome == 'failure'
+        run: |
+          echo "At least one zip could not be converted. Open the Convert step above to read why."
+          exit 1
